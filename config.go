@@ -200,10 +200,11 @@ func (c *settings) reload() bool {
 
 // apply는 표시 설정을 화면에 반영한다(언어·테마·주 시작·시각 표기).
 func (c *settings) apply() {
-	lang = c.Language
+	lang := c.Language
 	if lang == "auto" || lang == "" {
 		lang = systemLang()
 	}
+	english.Store(lang == "en")
 	weekStart = time.Sunday
 	if c.WeekStart == "monday" {
 		weekStart = time.Monday

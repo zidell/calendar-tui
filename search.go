@@ -16,9 +16,24 @@ import (
 const searchSpan = 365 // 오늘 앞뒤 날 수
 
 func (m model) openSearch() (tea.Model, tea.Cmd) {
-	t0 := time.Now()
-	evs, err := m.db.b.events(m.today.AddDate(0, 0, -searchSpan), m.today.AddDate(0, 0, searchSpan+1))
-	logLine(fmt.Sprintf("search load %d events %v", len(evs), time.Since(t0).Round(time.Millisecond)))
+	m.searchAll = nil
+	m.searchErr = ""
+	if m.db.remote != nil {
+		m.db.remote.search++
+	} else {
+		t0 := time.Now()
+		evs, err := m.db.b.events(m.today.AddDate(0, 0, -searchSpan), m.today.AddDate(0, 0, searchSpan+1))
+		logLine(fmt.Sprintf("search load %d events %v", len(evs), time.Since(t0).Round(time.Millisecond)))
+		m.setSearch(evs, err)
+	}
+	m.searchIn.SetValue("")
+	m.searchIn.Placeholder = L("제목·장소·메모", "title, location, notes")
+	m.searchSel = 0
+	cmd := m.searchIn.Focus()
+	return m.push(mSearch), cmd
+}
+
+func (m *model) setSearch(evs []event, err error) {
 	m.searchAll = nil
 	for _, e := range evs {
 		if c := m.db.calendar(e.calID); m.db.visible(c) && !c.isHoliday() {
@@ -29,11 +44,6 @@ func (m model) openSearch() (tea.Model, tea.Cmd) {
 	if err != nil {
 		m.searchErr = err.Error()
 	}
-	m.searchIn.SetValue("")
-	m.searchIn.Placeholder = L("제목·장소·메모", "title, location, notes")
-	m.searchSel = 0
-	cmd := m.searchIn.Focus()
-	return m.push(mSearch), cmd
 }
 
 // searchHits는 지금 입력과 맞는 일정.
@@ -43,7 +53,13 @@ func (m model) searchHits() []event {
 		return nil
 	}
 	var up, past []event
-	for _, e := range m.searchAll {
+	events := m.searchAll
+	if r := m.db.remote; r != nil {
+		for _, c := range r.writes {
+			events = c.apply(events, !c.e.lastDay().Before(m.today.AddDate(0, 0, -searchSpan)) && c.e.start.Before(m.today.AddDate(0, 0, searchSpan+1)))
+		}
+	}
+	for _, e := range events {
 		if !strings.Contains(strings.ToLower(e.title+"\n"+e.location+"\n"+e.memo), q) {
 			continue
 		}
@@ -99,6 +115,8 @@ func (m model) searchModal() string {
 	rows := []string{m.searchIn.View(), ""}
 	hits, start, shown := m.searchRows()
 	switch {
+	case m.db.remote != nil && m.db.remote.search != m.db.remote.searched:
+		rows = append(rows, helpSt.Render(L("불러오는 중…", "Loading…")))
 	case m.searchErr != "":
 		rows = append(rows, errSt.Render(m.searchErr))
 	case strings.TrimSpace(m.searchIn.Value()) == "":

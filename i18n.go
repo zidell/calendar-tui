@@ -6,15 +6,16 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
 // 화면 언어. 한국어(ko)와 영어(en)만. config.toml [display] language = auto면 시스템 언어로 정한다.
 // 문자열은 쓰는 자리에서 L("한국어", "English")로 고른다(따로 키 표를 두면 두 곳을 맞춰야 해서).
-var lang = "ko"
+var english atomic.Bool
 
 func L(ko, en string) string {
-	if lang == "en" {
+	if english.Load() {
 		return en
 	}
 	return ko
@@ -47,7 +48,7 @@ var (
 )
 
 func weekName(wd time.Weekday) string {
-	if lang == "en" {
+	if english.Load() {
 		return wd.String()[:3]
 	}
 	return []string{"일", "월", "화", "수", "목", "금", "토"}[wd]
@@ -55,7 +56,7 @@ func weekName(wd time.Weekday) string {
 
 // monthTitle은 "2026년 10월" / "October 2026".
 func monthTitle(t time.Time) string {
-	if lang == "en" {
+	if english.Load() {
 		return t.Format("January 2006")
 	}
 	return fmt.Sprintf("%d년 %d월", t.Year(), int(t.Month()))
@@ -63,7 +64,7 @@ func monthTitle(t time.Time) string {
 
 // dayLabel은 "10월 4일 (일)" / "Sun, Oct 4".
 func dayLabel(d time.Time) string {
-	if lang == "en" {
+	if english.Load() {
 		return d.Format("Mon, Jan 2")
 	}
 	return fmt.Sprintf("%d월 %d일 (%s)", int(d.Month()), d.Day(), weekName(d.Weekday()))
@@ -74,7 +75,7 @@ func clock(t time.Time) string {
 	if !clock12 {
 		return t.Format("15:04")
 	}
-	if lang == "en" {
+	if english.Load() {
 		return t.Format("3:04pm")
 	}
 	if t.Hour() < 12 {

@@ -207,7 +207,7 @@ func (r repeatKind) label(base time.Time) string {
 	case repMonthly:
 		return fmt.Sprintf(L("매월 %d일", "Every month on day %d"), base.Day())
 	case repYearly:
-		if lang == "en" {
+		if english.Load() {
 			return "Every year on " + base.Format("Jan 2")
 		}
 		return fmt.Sprintf("매년 %d월 %d일", int(base.Month()), base.Day())
@@ -267,19 +267,28 @@ type store struct {
 	b      backend
 	cfg    *settings
 	cals   []calendar
+	remote *remoteStore
 	months map[string][]event // "2006-01" → 그 달에 걸치는 회차
 	err    string
 }
 
 func newStore(b backend, cfg *settings) *store {
 	s := &store{b: b, cfg: cfg}
+	if _, ok := b.(*googleBackend); ok {
+		s.remote = &remoteStore{}
+		s.months = map[string][]event{}
+	}
 	s.invalidate()
 	return s
 }
 
-// invalidate는 캐시를 비운다. 저장·삭제 뒤와 주기적 새로고침 때 부른다.
+// 로컬 캐시는 비우고 원격 캐시는 새 응답이 올 때까지 표시한다.
 func (s *store) invalidate() {
 	s.cfg.reload() // config.toml을 바깥(에이전트·편집기)에서 고쳤으면 다시 읽는다
+	if s.remote != nil {
+		s.remote.refresh()
+		return
+	}
 	s.months = map[string][]event{}
 	s.cals = s.b.calendars()
 }
@@ -325,6 +334,9 @@ func (s *store) defaultCal() calendar {
 
 func (s *store) month(t time.Time) []event {
 	mk := t.Format("2006-01")
+	if s.remote != nil {
+		return s.remote.preview(s.months[mk], t)
+	}
 	if evs, ok := s.months[mk]; ok {
 		return evs
 	}

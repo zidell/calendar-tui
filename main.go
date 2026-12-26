@@ -42,6 +42,7 @@ const (
 )
 
 type model struct {
+	input      int // 마지막 요청 뒤에 다른 입력이 있었는지 판별
 	cursor     time.Time
 	view       int // vMonth · vWeek · vAgenda (views.go)
 	today      time.Time
@@ -100,7 +101,7 @@ func newModel(b backend, cfg *settings) model {
 
 // Init은 창 제목을 정한다(Terminal 창·탭 이름).
 func (m model) Init() tea.Cmd {
-	return tea.Batch(refreshTick(), tea.SetWindowTitle(windowTitle()))
+	return tea.Batch(m.loadRemote(), refreshTick(), tea.SetWindowTitle(windowTitle()))
 }
 
 func windowTitle() string { return L("▦ 캘린더", "▦ Calendar") }
@@ -154,6 +155,8 @@ func (m model) move(t time.Time) model {
 // Update는 포커스 들어옴·나감을 처리하고 나머지는 update로 넘긴다.
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg.(type) {
+	case tea.KeyMsg, tea.MouseMsg, dockKeyMsg:
+		m.input++
 	case tea.FocusMsg: // 바깥에서 바뀐 일정이 있을 수 있어 한 번 다시 읽는다(로컬 DB)
 		dock.Focus(true)
 		logLine("focus in")
@@ -163,7 +166,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		dock.Focus(false)
 		logLine("focus out")
 	}
-	return m.update(msg)
+	next, cmd := m.update(msg)
+	n := next.(model)
+	if n.db.remote == nil {
+		return next, cmd
+	}
+	return n, tea.Batch(cmd, n.loadRemote())
 }
 
 func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -171,10 +179,12 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.colorScheme(dark)
 	}
 	switch msg := msg.(type) {
+	case calendarsLoaded, eventsLoaded, writeDone:
+		return m.receiveRemote(msg)
 	case dockKeyMsg:
 		switch string(msg) {
 		case "cmd+q":
-			return m, tea.Quit
+			return m.quit()
 		case "cmd+a":
 			return m.update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("a")})
 		case "cmd+v":
@@ -190,7 +200,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.ClearScreen
 	case reloadMsg:
 		m.reload = true
-		return m, tea.Quit
+		return m.quit()
 	case refreshMsg:
 		m.db.invalidate()
 		m = m.syncToday()
@@ -225,7 +235,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		logKey(msg, m.top())
 		msg = m.shortcutKey(msg)
 		if msg.String() == "ctrl+c" {
-			return m, tea.Quit
+			return m.quit()
 		}
 		if m.top() == mNone {
 			return m.updateCal(msg)
@@ -285,7 +295,7 @@ func (m model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m model) updateCal(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch k.String() {
 	case "q":
-		return m, tea.Quit
+		return m.quit()
 	case "left", "h":
 		return m.move(m.cursor.AddDate(0, 0, -1)), nil
 	case "right", "l":
@@ -312,6 +322,7 @@ func (m model) updateCal(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "t":
 		return m.move(m.today), nil
 	case "r":
+		m.db.err = ""
 		m.db.invalidate()
 		return m, nil
 	case "g":
@@ -477,6 +488,9 @@ func (m model) updateConfirm(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	default:
 		return m, nil
 	}
+	if m.db.remote != nil {
+		return m.submit(change{e: m.detail, sp: span(m.confirmBtn), remove: true})
+	}
 	if err := m.db.b.remove(m.detail, span(m.confirmBtn)); err != nil {
 		m.confirmErr = err.Error()
 		return m, nil
@@ -549,6 +563,10 @@ func (m model) updateForm(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m model) saveForm() (tea.Model, tea.Cmd) {
+	if m.form.calID == "" {
+		m.form.err = L("쓸 수 있는 캘린더가 없습니다", "No writable calendar")
+		return m, nil
+	}
 	e, err := m.form.toEvent()
 	if err != nil {
 		m.form.err = err.Error()
@@ -576,6 +594,9 @@ func (m model) updateSpan(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m model) commit(e event, sp span) (tea.Model, tea.Cmd) {
 	if m.top() == mSpan {
 		m = m.pop()
+	}
+	if m.db.remote != nil {
+		return m.submit(change{e: e, sp: sp})
 	}
 	id, err := m.db.b.save(e, sp)
 	if err != nil {
@@ -732,7 +753,9 @@ func main() {
 	if i := slices.Index(viewNames, cfg.View); i >= 0 {
 		m.view = i
 	}
-	cfg.writeConfig(m.db.cals) // 처음이면 만들고, 계정·캘린더 목록이 바뀌었으면 갱신
+	if m.db.remote == nil {
+		cfg.writeConfig(m.db.cals)
+	}
 	if t, err := parseDate(os.Getenv("CAL_CURSOR")); err == nil {
 		m = m.move(t)
 	}

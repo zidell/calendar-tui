@@ -20,11 +20,7 @@ import (
 
 const gcalAPI = "https://www.googleapis.com/calendar/v3"
 
-// 네트워크 왕복이 화면을 멈추지 않게 받아 둔 것을 먼저 돌려주고 뒤에서 다시 받는다(stale-while-revalidate).
-// 다시 받은 내용이 다르면 storeChanges로 알려 화면이 새로 읽는다(EventKit 변경 알림과 같은 길).
-// 처음 보는 기간만 기다려서 받고, 달 단위로 읽으면 앞뒤 달을 미리 받아 둔다. 쓰기 뒤엔 받아 둔 일정을 버린다
-// (저장한 일정을 바로 찾아 커서를 옮겨야 해서, main.go commit).
-// 2026-10-26 측정(윈도우, 캘린더 8개): 달 하나 0.8초(첫 연결 4.5초), 앞뒤 1년 0.9초, 캘린더 목록 0.7초.
+// 기간 조회와 캐시는 async.go에서 관리한다.
 type googleBackend struct {
 	hc  *http.Client
 	api string // gcalAPI. 테스트에선 가짜 서버
@@ -35,13 +31,6 @@ type googleBackend struct {
 	defRem   map[string][]gReminder // 캘린더 기본 알림(일정이 useDefault면 이걸 쓴다)
 	calsAt   time.Time              // 캘린더 목록을 받은 때
 	calsBusy bool
-	cache    map[[2]int64]*gSpan // [from, to) → 받아 둔 일정
-}
-
-type gSpan struct {
-	evs  []event
-	at   time.Time
-	busy bool
 }
 
 // refreshGap: 이보다 최근에 받은 것은 다시 받지 않는다(포커스가 잦게 오갈 때).
@@ -251,13 +240,6 @@ func (g *googleBackend) tzOf(cal string) string {
 	return g.tz[cal]
 }
 
-// dropCache는 받아 둔 일정을 버린다(쓴 뒤).
-func (g *googleBackend) dropCache() {
-	g.mu.Lock()
-	g.cache = nil
-	g.mu.Unlock()
-}
-
 // listEvents는 캘린더 하나의 [from, to) 일정을 모두 받는다. single이면 반복을 회차로 펼친 것.
 func (g *googleBackend) listEvents(cal string, from, to time.Time, single bool) ([]gEvent, error) {
 	q := url.Values{"timeMin": {from.Format(time.RFC3339)}, "timeMax": {to.Format(time.RFC3339)},
@@ -280,83 +262,10 @@ func (g *googleBackend) listEvents(cal string, from, to time.Time, single bool) 
 	}
 }
 
-// events는 [from, to) 일정. 받아 둔 게 있으면 그걸 돌려주고 뒤에서 다시 받는다. 달 단위면 앞뒤 달도 미리 받는다.
-func (g *googleBackend) events(from, to time.Time) ([]event, error) {
-	key := [2]int64{from.Unix(), to.Unix()}
-	g.mu.Lock()
-	c := g.cache[key]
-	g.mu.Unlock()
-	if c != nil {
-		g.revalidate(from, to, false)
-	} else {
-		evs, err := g.fetch(from, to)
-		if err != nil {
-			return evs, err
-		}
-		g.mu.Lock()
-		if g.cache == nil {
-			g.cache = map[[2]int64]*gSpan{}
-		}
-		c = &gSpan{evs: evs, at: time.Now()}
-		g.cache[key] = c
-		g.mu.Unlock()
-	}
-	if from.Day() == 1 && to.Equal(from.AddDate(0, 1, 0)) {
-		for _, d := range []int{-1, 1} {
-			f := from.AddDate(0, d, 0)
-			g.revalidate(f, f.AddDate(0, 1, 0), true)
-		}
-	}
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return c.evs, nil
-}
-
-// revalidate는 그 기간을 뒤에서 다시 받는다. 받아 둔 게 없으면 prefetch일 때만 받는다(미리 받기).
-// 내용이 바뀌었으면 화면에 알린다.
-func (g *googleBackend) revalidate(from, to time.Time, prefetch bool) {
-	key := [2]int64{from.Unix(), to.Unix()}
-	g.mu.Lock()
-	if g.cache == nil {
-		g.cache = map[[2]int64]*gSpan{}
-	}
-	c := g.cache[key]
-	switch {
-	case c == nil && !prefetch, c != nil && (c.busy || time.Since(c.at) < refreshGap):
-		g.mu.Unlock()
-		return
-	case c == nil:
-		c = &gSpan{}
-		g.cache[key] = c
-	}
-	c.busy = true
-	g.mu.Unlock()
-	go func() {
-		evs, err := g.fetch(from, to)
-		g.mu.Lock()
-		defer g.mu.Unlock()
-		c.busy = false
-		if g.cache[key] != c { // 그사이 쓰기로 버려졌다
-			return
-		}
-		if err != nil {
-			if c.at.IsZero() { // 미리 받기가 실패하면 자리를 비워 나중에 기다려서 받게 한다
-				delete(g.cache, key)
-			}
-			return
-		}
-		changed := !c.at.IsZero() && !reflect.DeepEqual(evs, c.evs)
-		c.evs, c.at = evs, time.Now()
-		if changed {
-			notifyChanged()
-		}
-	}()
-}
-
-// fetch는 모든 캘린더를 동시에 읽는다. 반복 회차는 원본(master)의 규칙을 봐야 반복 종류를 알 수 있어,
+// events는 모든 캘린더를 동시에 읽는다. 반복 회차는 원본(master)의 규칙을 봐야 반복 종류를 알 수 있어,
 // 회차가 있는 캘린더는 같은 기간의 원본 목록(singleEvents=false)도 받는다. 그래도 없는 원본은 하나씩 읽는다.
 // 결과는 비교할 수 있게 정렬한다.
-func (g *googleBackend) fetch(from, to time.Time) ([]event, error) {
+func (g *googleBackend) events(from, to time.Time) ([]event, error) {
 	g.mu.Lock()
 	cals := g.cals
 	g.mu.Unlock()
@@ -704,7 +613,6 @@ func firstOcc(master gEvent, occ time.Time) bool {
 // save: 새 일정은 만들고, 있던 일정은 받아서 고친 뒤 통째로 다시 쓴다(모르는 칸 — 참석자·회의 정보 등 — 보존).
 // 반복 일정 "이후 모두"는 구글 API에 그 옵션이 없어, 구글 웹처럼 기존 반복을 전 회차까지로 끊고 새 반복을 만든다.
 func (g *googleBackend) save(e event, sp span) (string, error) {
-	defer g.dropCache()
 	if e.id == "" {
 		var rules []string
 		if e.repeat > repNone && e.repeat < repeatCount {
@@ -769,7 +677,6 @@ func (g *googleBackend) kindOf(master gEvent) repeatKind {
 }
 
 func (g *googleBackend) remove(e event, sp span) error {
-	defer g.dropCache()
 	cal, inst := splitRef(e.ref)
 	if e.repeat == repNone {
 		return g.notFound(g.do("DELETE", evPath(cal, e.id), nil, nil, nil))

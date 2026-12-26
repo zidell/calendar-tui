@@ -178,7 +178,7 @@ func buttonAt(ln string, x int, labels ...string) int {
 // helpKeyAt은 도움말 줄 가로 위치 x에 있는 항목("a 빠른 추가")의 키. 화살표 항목·모르는 키는 없음.
 func (m model) helpKeyAt(x int) (tea.KeyMsg, bool) {
 	ln := m.help()
-	for _, e := range []string{m.db.err, m.db.cfg.err} { // View처럼 오류가 앞에 붙는다
+	for _, e := range []string{m.status(), m.db.err, m.db.cfg.err} { // View처럼 오류가 앞에 붙는다
 		if e != "" {
 			ln = " " + e + ln
 		}

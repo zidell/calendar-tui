@@ -854,6 +854,9 @@ func (m model) View() string {
 		out = overlay(out, m.modal(k), m.width, h)
 	}
 	help := []seg{{helpSt, m.help()}}
+	if status := m.status(); status != "" {
+		help = append([]seg{{helpSt, " " + status}}, help...)
+	}
 	if m.db.err != "" {
 		help = append([]seg{{errSt, " " + m.db.err}}, help...)
 	}

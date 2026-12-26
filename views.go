@@ -182,7 +182,7 @@ func hourLabel(h int) string {
 	switch {
 	case !clock12:
 		return t.Format("15:04")
-	case lang == "en":
+	case english.Load():
 		return t.Format("3pm")
 	case h < 12:
 		return "오전 " + t.Format("3") + "시"
